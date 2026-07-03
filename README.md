@@ -77,6 +77,59 @@ thread-per-request scaling problem, but legacy code using `synchronized`
 around blocking calls (common in older libraries/JDBC drivers) can still
 silently pin carrier threads and needs auditing when migrating to virtual threads.
 
+## When to use virtual threads (and when not to)
+
+**Use them when:**
+- The workload is **I/O-bound and blocking**: DB calls, HTTP calls, file
+  I/O, waiting on locks/queues — anywhere a thread spends most of its life
+  parked, not computing.
+- You want **thread-per-task/thread-per-request simplicity** without
+  rewriting to reactive/async (`CompletableFuture` chains, `Mono`/`Flux`).
+  Virtual threads let you keep simple sequential, blocking-style code and
+  still scale.
+- You need **very high concurrency** — thousands to millions of concurrent
+  in-flight requests/tasks — where platform threads would exhaust memory
+  (~1MB stack each) or OS thread limits long before CPU/network capacity
+  is the bottleneck.
+- You're replacing a **fixed platform-thread pool that's the throughput
+  bottleneck** for I/O-heavy work — exactly what the benchmark above shows
+  (200 platform threads capped throughput, virtual threads didn't).
+- You have **fan-out/fan-in patterns** (e.g. call 5 downstream services
+  concurrently per request) that become trivial to spin up per-call
+  without pool-sizing math.
+
+**Don't use them (or they won't help) when:**
+- The workload is **CPU-bound**: tight loops, computation, parsing,
+  serialization. Virtual threads still ultimately run on a limited number
+  of carrier threads (~number of CPU cores by default) — more virtual
+  threads doesn't create more compute capacity. A platform
+  `ForkJoinPool`/fixed pool sized to core count is the right tool here.
+- Code holds **`synchronized` blocks/methods around blocking calls** —
+  this pins the virtual thread to its carrier thread (see the Pinning demo
+  above), losing the scalability benefit and potentially starving the
+  carrier pool under load. Fix by switching to `ReentrantLock`, or audit
+  third-party/legacy libraries (older JDBC drivers, some connection pools)
+  before migrating.
+- You need a **small, fixed number of long-lived worker threads** (e.g. a
+  background scheduler thread, a single dedicated event-loop thread) —
+  virtual threads are for cheap, short-to-medium-lived, high-cardinality
+  tasks, not for replacing intentionally singleton/small thread pools.
+- Code has **thread-local-heavy usage with large/expensive
+  `ThreadLocal`s** — virtual threads support `ThreadLocal`, but since you
+  may have far more of them, memory-heavy thread-locals multiply;
+  consider `ScopedValue` (also newer in the JDK) if this becomes an issue.
+- You rely on a **thread pool's size as implicit backpressure/rate
+  limiting** (e.g. "only 200 platform threads" was accidentally capping
+  concurrent load on a fragile downstream dependency). Switching to
+  virtual threads removes that accidental throttle — you may now need an
+  explicit `Semaphore` or rate limiter to protect the downstream system.
+
+**One-line summary**: virtual threads fix the *I/O-bound thread-scaling
+problem*, not the *CPU-bound compute problem* — pick them when threads
+spend their time waiting, not computing, and watch out for
+`synchronized`-induced pinning and removed implicit backpressure when
+migrating existing pooled code.
+
 ## Key interview talking points this POC backs up
 
 1. Virtual threads are JVM-managed and cheap (no dedicated OS thread per
